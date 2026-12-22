@@ -758,6 +758,13 @@ create table if not exists watchlist_entries (
   created_at timestamptz not null default now()
 );
 
+alter table watchlist_entries add column if not exists research_workbenches jsonb not null default '[]';
+alter table watchlist_entries add column if not exists research_next_at timestamptz;
+alter table watchlist_entries add column if not exists research_history jsonb not null default '[]';
+create index if not exists idx_watchlist_research_due on watchlist_entries (research_next_at)
+  where research_next_at is not null;
+
+
 create unique index if not exists watchlist_entries_wallet_identity_uniq on watchlist_entries(wallet_address, identity_key);
 create index if not exists watchlist_entries_wallet_created_idx on watchlist_entries(wallet_address, created_at desc);
 
