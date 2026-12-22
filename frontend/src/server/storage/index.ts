@@ -317,7 +317,7 @@ export const storageSchemaContract = {
     "exportWalletData",
     "deleteWalletData",
   ],
-  migration: "frontend/src/server/storage/schema.sql",
+  migration: "db/migrations",
 };
 
 function getAgentRuns() {

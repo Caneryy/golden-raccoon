@@ -2,7 +2,8 @@
  * Postgres adapter for the V3 alert engine. Optional: when a connection
  * string (SUPABASE_DB_URL, POSTGRES_URL, or DATABASE_URL) is present and
  * `pg` is installed, the alert storage functions dual-write rows to the
- * Postgres tables defined in `frontend/src/server/storage/schema.sql`.
+ * Postgres tables defined in `db/migrations` and snapshotted in
+ * `frontend/src/server/storage/schema.sql`.
  *
  * Design notes:
  *  - Reads stay in-memory so existing synchronous callers (routes,
@@ -19,10 +20,10 @@
  *  - If the very first connection attempt fails the cached `connectPromise`
  *    is reset so the next write can retry instead of being permanently
  *    silenced.
- *  - `applySchema()` runs `schema.sql` once at boot so the SQL tables are
- *    physically present in the database, satisfying the audit
- *    requirement that "the added SQL tables are connected to the storage
- *    implementation". All statements in the schema are `IF NOT EXISTS`.
+ *  - `applySchema()` runs the adapter snapshot `schema.sql` once at boot so
+ *    the SQL tables are physically present. Canonical versioned migrations
+ *    live in `db/migrations` and are applied with `scripts/migrate.mjs`.
+ *    All statements in the snapshot are `IF NOT EXISTS`.
  *
  * This file does not assume `pg` is present. If the dependency is not
  * installed we fall back to a "schema connection string detected but no
