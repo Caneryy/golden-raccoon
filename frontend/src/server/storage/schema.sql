@@ -350,7 +350,7 @@ create table if not exists recovery_requests (
 );
 create index if not exists recovery_requests_wallet_updated_idx on recovery_requests(wallet_address, updated_at desc);
 create index if not exists recovery_requests_status_idx on recovery_requests(status);
-create unique index if not exists recovery_requests_active_unique on recovery_requests(wallet_address, recovery_type, coalesce(asset, E'\0'), coalesce(consumer, E'\0'))
+create unique index if not exists recovery_requests_active_unique on recovery_requests(wallet_address, recovery_type, coalesce(asset, ''), coalesce(consumer, ''))
   where status in ('requested', 'prepared');
 
 create table if not exists user_rules (
