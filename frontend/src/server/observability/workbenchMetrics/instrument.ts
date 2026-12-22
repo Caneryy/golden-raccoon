@@ -21,6 +21,7 @@ import {
 } from "./outcome";
 import { isProviderName, resolveProviderName, type ProviderName } from "./providers";
 import { isWorkbenchId, recordProviderCall, recordWorkbenchRequest, registerWorkbench } from "./store";
+import { isInsightsRequest, withInsightsGuard } from "@/server/api/insightsGuard";
 import {
   getProviderHealthRegistry,
   isProviderUnavailableError,
@@ -265,7 +266,12 @@ export function withWorkbenchMetrics<Args extends unknown[], Result>(
     let outcome: WorkbenchOutcome = "internal_error";
     let recorded = false;
     try {
-      const result = await runContext().run({ workbench }, () => handler(...args));
+      const result = await runContext().run({ workbench }, () => {
+        if (isInsightsRequest(args[0])) {
+          return withInsightsGuard(args[0], () => handler(...args)) as Promise<Result> | Result;
+        }
+        return handler(...args);
+      });
       durationMs = now() - startedAt;
       outcome = await classifyResult(result).catch(() => "internal_error" as const);
       return result;
