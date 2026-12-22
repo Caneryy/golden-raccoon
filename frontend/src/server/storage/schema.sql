@@ -350,7 +350,7 @@ create table if not exists recovery_requests (
 );
 create index if not exists recovery_requests_wallet_updated_idx on recovery_requests(wallet_address, updated_at desc);
 create index if not exists recovery_requests_status_idx on recovery_requests(status);
-create unique index if not exists recovery_requests_active_unique on recovery_requests(wallet_address, recovery_type, coalesce(asset, E'\0'), coalesce(consumer, E'\0'))
+create unique index if not exists recovery_requests_active_unique on recovery_requests(wallet_address, recovery_type, coalesce(asset, ''), coalesce(consumer, ''))
   where status in ('requested', 'prepared');
 
 create table if not exists user_rules (
@@ -868,3 +868,26 @@ select
     'delete','delete','delete',
     'anonymize','delete'
   ]) as strategy;
+
+-- Application-minted text ids (run_*, rec_*) so persistent reads can round-trip
+-- the same records the in-memory store already creates.
+alter table if exists watchlist_scan_runs drop constraint if exists watchlist_scan_runs_agent_run_id_fkey;
+alter table if exists agent_results drop constraint if exists agent_results_run_id_fkey;
+alter table if exists recommendations drop constraint if exists recommendations_run_id_fkey;
+alter table if exists source_snapshots drop constraint if exists source_snapshots_run_id_fkey;
+alter table if exists source_snapshots drop constraint if exists source_snapshots_result_id_fkey;
+
+alter table if exists agent_runs alter column id drop default;
+alter table if exists agent_runs alter column id type text using id::text;
+alter table if exists agent_runs add column if not exists results jsonb not null default '[]'::jsonb;
+alter table if exists agent_runs add column if not exists target_token jsonb;
+
+alter table if exists recommendations alter column id drop default;
+alter table if exists recommendations alter column id type text using id::text;
+alter table if exists recommendations alter column run_id drop default;
+alter table if exists recommendations alter column run_id type text using run_id::text;
+
+alter table if exists watchlist_scan_runs alter column agent_run_id type text using agent_run_id::text;
+
+alter table if exists transaction_lifecycle_events alter column id drop default;
+alter table if exists transaction_lifecycle_events alter column id type text using id::text;

@@ -28,7 +28,7 @@ setting up a local environment.
 | Real quote providers (Horizon, DexScreener) | ✅ V2 |
 | Stellar trustline + swap parity | ✅ V2 |
 | Risk Registry contract (Soroban) | ✅ V2 |
-| Supabase persistent storage | 🔜 V2 |
+| Supabase persistent storage | ✅ V2 |
 | Semi-auto execution with user rules | 🔜 V2 |
 | Discovery agent + alerts | 🔜 V3 |
 
@@ -159,7 +159,7 @@ financial, investment, or legal advice. Always do your own research.
 - [x] Real quote adapters (Stellar Horizon + EVM DexScreener)
 - [x] Stellar trustline creation and swap parity
 - [x] Soroban Risk Registry contract hardening
-- [ ] Supabase persistent storage adapter
+- [x] Supabase persistent storage adapter
 - [ ] User rules / strategy configuration
 - [ ] History and watchlist pages
 

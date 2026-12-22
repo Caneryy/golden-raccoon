@@ -1,18 +1,16 @@
 /**
- * Postgres adapter for the V3 alert engine. Optional: when a connection
+ * Postgres adapter for durable storage. Optional: when a connection
  * string (SUPABASE_DB_URL, POSTGRES_URL, or DATABASE_URL) is present and
- * `pg` is installed, the alert storage functions dual-write rows to the
- * Postgres tables defined in `frontend/src/server/storage/schema.sql`.
+ * `pg` is installed, storage reads and writes go to the Postgres tables
+ * defined in `frontend/src/server/storage/schema.sql`.
  *
  * Design notes:
- *  - Reads stay in-memory so existing synchronous callers (routes,
- *    fixtures, dashboards) keep working without async refactors.
- *  - Writes go through memory immediately so the caller sees the row,
- *    then fire a best-effort mirror write to Postgres. When the mirror
- *    fails the row stays in memory and `getStorageHealth()` flags
- *    `persistent: false` so operators see the degraded state.
- *  - All mirror writes share a single promise chain so the natural
- *    call order (`createAlertRule` -> `createAlert` -> `createAlertDelivery`)
+ *  - When configured, Postgres is the source of truth for reads. Process
+ *    memory is used only in local/demo mode with no connection string.
+ *  - Writes are awaited by callers. Failures propagate so the request
+ *    can surface an error instead of returning a row that never landed.
+ *  - All writes share a single promise chain so the natural call order
+ *    (`createAlertRule` -> `createAlert` -> `createAlertDelivery`)
  *    is preserved across the Postgres boundary and the alerts FOREIGN
  *    KEY on `alerts.rule_id references alert_rules(id)` cannot fire
  *    before the rule row exists.
@@ -239,6 +237,7 @@ class PostgresStorageAdapter {
   private mirrorQueue: Promise<unknown> = Promise.resolve();
 
   isConfigured(): boolean {
+    this.connectionString = resolveConnectionString();
     return Boolean(this.connectionString);
   }
 
@@ -1218,6 +1217,35 @@ class PostgresStorageAdapter {
     return result;
   }
 
+  async queryRows(text: string, values?: unknown[]): Promise<Record<string, unknown>[]> {
+    if (!this.isConfigured()) {
+      throw new Error("Postgres storage is not configured.");
+    }
+    if (!(await this.ensurePool()) || !this.pool) {
+      throw new Error(this.lastError ?? "Postgres storage is configured but not connected.");
+    }
+    const result = await this.pool.query(text, values);
+    return result.rows as Record<string, unknown>[];
+  }
+
+  async executeWrite(text: string, values?: unknown[]): Promise<number> {
+    if (!this.isConfigured()) {
+      throw new Error("Postgres storage is not configured.");
+    }
+    if (!(await this.ensurePool()) || !this.pool) {
+      throw new Error(this.lastError ?? "Postgres storage is configured but not connected.");
+    }
+    try {
+      const result = await this.pool.query(text, values);
+      this.mirrorSuccessCount += 1;
+      return result.rowCount ?? 0;
+    } catch (error) {
+      this.mirrorFailureCount += 1;
+      this.lastError = error instanceof Error ? error.message : String(error);
+      throw error;
+    }
+  }
+
   async pruneExpiredRecordsFromPg(config: {
     agentRunsCutoff: Date;
     alertObservationsCutoff: Date;
@@ -1450,6 +1478,11 @@ export function getPostgresStorageAdapter(): PostgresStorageAdapter {
   if (!adapterSingleton) adapterSingleton = new PostgresStorageAdapter();
 
   return adapterSingleton;
+}
+
+export function resetPostgresStorageAdapterForTests() {
+  adapterSingleton = null;
+  loadedPgModule = undefined;
 }
 
 
