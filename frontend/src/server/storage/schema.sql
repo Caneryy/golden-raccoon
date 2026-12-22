@@ -93,9 +93,11 @@ create table if not exists source_snapshots (
 );
 
 create table if not exists recommendations (
-  id uuid primary key default gen_random_uuid(),
+  id text primary key default gen_random_uuid()::text,
   run_id text references agent_runs(id) on delete set null,
   wallet_address text not null,
+  chain_family text not null default 'evm' check (chain_family in ('evm', 'stellar')),
+  network text,
   action text not null,
   decision_score integer not null,
   confidence numeric not null,
@@ -105,10 +107,11 @@ create table if not exists recommendations (
 );
 
 create table if not exists approvals (
-  id uuid primary key default gen_random_uuid(),
+  id text primary key default gen_random_uuid()::text,
   wallet_address text not null,
   decision_id text,
   tx_hash text not null,
+  chain_family text not null default 'evm' check (chain_family in ('evm', 'stellar')),
   network text,
   action text,
   asset text,
@@ -354,21 +357,27 @@ create table if not exists recovery_requests (
 );
 create index if not exists recovery_requests_wallet_updated_idx on recovery_requests(wallet_address, updated_at desc);
 create index if not exists recovery_requests_status_idx on recovery_requests(status);
-create unique index if not exists recovery_requests_active_unique on recovery_requests(wallet_address, recovery_type, coalesce(asset, E'\0'), coalesce(consumer, E'\0'))
+create unique index if not exists recovery_requests_active_unique on recovery_requests(wallet_address, recovery_type, coalesce(asset, ''), coalesce(consumer, ''))
   where status in ('requested', 'prepared');
 
 create table if not exists user_rules (
   id uuid primary key default gen_random_uuid(),
   wallet_address text not null unique,
+  chain_family text not null default 'evm' check (chain_family in ('evm', 'stellar')),
+  network text,
   max_risk_score integer not null,
   max_trade_percent numeric not null,
   max_meme_exposure_percent numeric not null,
   max_daily_transaction_value_usd numeric not null default 1000,
   max_slippage_bps integer not null default 100,
+  min_stable_reserve_percent numeric,
   allowed_chains jsonb not null default '[]'::jsonb,
   blocked_tokens jsonb not null default '[]'::jsonb,
+  blocked_issuers jsonb not null default '[]'::jsonb,
+  blocked_categories jsonb not null default '[]'::jsonb,
   allowed_actions jsonb not null default '[]'::jsonb,
   auto_execute boolean not null default false,
+  version integer not null default 1,
   created_at timestamptz not null default now()
 );
 
@@ -622,21 +631,7 @@ end $$;
 create table if not exists alert_rules (
   id text primary key,
   wallet_address text not null,
-  trigger_type text not null check (trigger_type in (
-    'critical_risk',
-    'liquidity_drop',
-    'holder_concentration_change',
-    'tax_control_change',
-    'phishing_detected',
-    'exploit_news',
-    'portfolio_concentration',
-    'stable_reserve_change',
-    'stellar_issuer_auth',
-    'stellar_clawback',
-    'stellar_trustline',
-    'stellar_contract_ttl',
-    'rpc_degradation'
-  )),
+  trigger_type text not null,
   observation_key text,
   threshold numeric not null,
   hysteresis numeric not null default 0,
@@ -647,6 +642,35 @@ create table if not exists alert_rules (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'alert_rules'::regclass
+      and conname = 'alert_rules_trigger_type_check'
+      and pg_get_constraintdef(oid) like '%workbench_finding_changed%'
+  ) then
+    alter table alert_rules drop constraint if exists alert_rules_trigger_type_check;
+    alter table alert_rules
+      add constraint alert_rules_trigger_type_check check (trigger_type in (
+        'critical_risk',
+        'liquidity_drop',
+        'holder_concentration_change',
+        'tax_control_change',
+        'phishing_detected',
+        'exploit_news',
+        'portfolio_concentration',
+        'stable_reserve_change',
+        'stellar_issuer_auth',
+        'stellar_clawback',
+        'stellar_trustline',
+        'stellar_contract_ttl',
+        'rpc_degradation',
+        'workbench_finding_changed'
+      ));
+  end if;
+end $$;
 
 create table if not exists alert_observations (
   id text primary key,
@@ -752,6 +776,13 @@ create table if not exists watchlist_entries (
   latest_status text check (latest_status in ('completed', 'partial', 'failed', 'stale')),
   created_at timestamptz not null default now()
 );
+
+alter table watchlist_entries add column if not exists research_workbenches jsonb not null default '[]';
+alter table watchlist_entries add column if not exists research_next_at timestamptz;
+alter table watchlist_entries add column if not exists research_history jsonb not null default '[]';
+create index if not exists idx_watchlist_research_due on watchlist_entries (research_next_at)
+  where research_next_at is not null;
+
 
 create unique index if not exists watchlist_entries_wallet_identity_uniq on watchlist_entries(wallet_address, identity_key);
 create index if not exists watchlist_entries_wallet_created_idx on watchlist_entries(wallet_address, created_at desc);
@@ -872,6 +903,66 @@ select
     'delete','delete','delete',
     'anonymize','delete'
   ]) as strategy;
+
+-- Issue #467: persist approvals, user rules and recommendations.
+-- Empty tables are valid; existing rows are left untouched. String ids
+-- minted by the storage layer (`rec_…`, `approval_…`) must round-trip,
+-- so uuid primary keys are widened to text. RLS matches the rest of
+-- this contract: enabled, no public policies, server uses a privileged
+-- connection (table owner / service role bypasses RLS unless FORCE).
+alter table recommendations add column if not exists chain_family text;
+alter table recommendations add column if not exists network text;
+alter table approvals add column if not exists chain_family text;
+alter table user_rules add column if not exists chain_family text;
+alter table user_rules add column if not exists network text;
+alter table user_rules add column if not exists min_stable_reserve_percent numeric;
+alter table user_rules add column if not exists blocked_issuers jsonb not null default '[]'::jsonb;
+alter table user_rules add column if not exists blocked_categories jsonb not null default '[]'::jsonb;
+alter table user_rules add column if not exists version integer not null default 1;
+
+do $$
+begin
+  begin
+    alter table recommendations alter column id drop default;
+  exception when others then null;
+  end;
+  begin
+    alter table recommendations alter column id type text using id::text;
+  exception when others then null;
+  end;
+  begin
+    alter table recommendations alter column id set default gen_random_uuid()::text;
+  exception when others then null;
+  end;
+  begin
+    alter table recommendations drop constraint if exists recommendations_run_id_fkey;
+  exception when others then null;
+  end;
+  begin
+    alter table recommendations alter column run_id type text using run_id::text;
+  exception when others then null;
+  end;
+  begin
+    alter table approvals alter column id drop default;
+  exception when others then null;
+  end;
+  begin
+    alter table approvals alter column id type text using id::text;
+  exception when others then null;
+  end;
+  begin
+    alter table approvals alter column id set default gen_random_uuid()::text;
+  exception when others then null;
+  end;
+end $$;
+
+alter table recommendations enable row level security;
+alter table approvals enable row level security;
+alter table user_rules enable row level security;
+
+create index if not exists recommendations_wallet_created_idx on recommendations(wallet_address, created_at desc);
+create index if not exists approvals_wallet_created_idx on approvals(wallet_address, created_at desc);
+create index if not exists user_rules_wallet_idx on user_rules(wallet_address);
 
 -- Issue #468: persist agent results and source snapshots with the parent
 -- run in one transaction. Existing JSONB-only rows stay readable.
