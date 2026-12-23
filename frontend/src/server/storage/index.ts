@@ -51,6 +51,11 @@ import {
   mirrorWatchlistEntryWrite,
   mirrorWatchlistEntryWriteBulk,
   mirrorWatchlistScanRunWrite,
+  mirrorRecommendationWrite,
+  mirrorApprovalWrite,
+  mirrorUserRuleWrite,
+  canonicalWalletAddress,
+  walletsMatch,
 } from "@/server/storage/postgresAdapter";
 export {
   authorizeAutoMode,
@@ -127,9 +132,40 @@ export function ensureStorageReady(): Promise<{ tried: boolean; hydrated: number
 
     try {
       const connected = await adapter.connect();
-      const result = connected.ok
-        ? { tried: true, hydrated: 0, skipped: 0, detail: "postgres source of truth" }
-        : { tried: true, hydrated: 0, skipped: 0, detail: connected.detail };
+      if (!connected.ok) {
+        const result = { tried: true, hydrated: 0, skipped: 0, detail: connected.detail };
+        store.__goldenRaccoonLastHydration = { ...result, at: new Date().toISOString() };
+
+        return result;
+      }
+
+      // Persistent reads serve #466 tables from Postgres. Hydration still
+      // restores approvals, user rules and other memory-backed tables that
+      // landed on main, so a cold start can see them.
+      const [alertHydrate, txHydrate, watchlistHydrate, decisionHydrate] = await Promise.all([
+        adapter.hydrateAlertTables({
+          rules: getAlertRulesStore(),
+          observations: getAlertObservationsStore(),
+          alerts: getAlertsStore(),
+          deliveries: getAlertDeliveriesStore(),
+        }),
+        adapter.hydrateTransactionTables({
+          transactions: getTransactions(),
+          events: getTransactionEvents(),
+        }),
+        adapter.hydrateWatchlistTables({
+          entries: getWatchlistEntries(),
+          scanRuns: getWatchlistScanRuns(),
+        }),
+        adapter.hydrateDecisionTables({
+          recommendations: getRecommendations(),
+          approvals: getApprovals(),
+          userRules: getUserRules(),
+        }),
+      ]);
+      const totalHydrated = alertHydrate.hydrated + txHydrate.hydrated + watchlistHydrate.hydrated + decisionHydrate.hydrated;
+      const totalSkipped = alertHydrate.skipped + txHydrate.skipped + watchlistHydrate.skipped + decisionHydrate.skipped;
+      const result = { tried: true, hydrated: totalHydrated, skipped: totalSkipped, detail: "postgres source of truth" };
       store.__goldenRaccoonLastHydration = { ...result, at: new Date().toISOString() };
 
       return result;
@@ -306,7 +342,7 @@ export const storageSchemaContract = {
     "exportWalletData",
     "deleteWalletData",
   ],
-  migration: "frontend/src/server/storage/schema.sql",
+  migration: "db/migrations",
 };
 
 function getAgentRuns() {
@@ -990,15 +1026,13 @@ export async function createAgentRunRecord(input: CreateAgentRunInput): Promise<
 
 export async function listRecommendationRecords(walletAddress?: string) {
   if (await persistentReadsEnabled()) {
-    return readThroughRequestCache(`recommendations:${walletAddress?.toLowerCase() ?? "*"}`, () =>
+    return readThroughRequestCache(`recommendations:${walletAddress ?? "*"}`, () =>
       persistentStore.listRecommendationRecords(walletAddress),
     );
   }
 
-  const normalizedWallet = walletAddress?.toLowerCase();
-
   return getRecommendations()
-    .filter((record) => !normalizedWallet || record.walletAddress.toLowerCase() === normalizedWallet)
+    .filter((record) => !walletAddress || walletsMatch(record.walletAddress, walletAddress))
     .sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime());
 }
 
@@ -1007,6 +1041,7 @@ export async function createRecommendationRecord(input: Omit<RecommendationRecor
     id: createRecordId("rec"),
     createdAt: new Date().toISOString(),
     ...input,
+    walletAddress: canonicalWalletAddress(input.walletAddress),
   };
 
   if (await persistentReadsEnabled()) {
@@ -1015,6 +1050,7 @@ export async function createRecommendationRecord(input: Omit<RecommendationRecor
   }
 
   getRecommendations().unshift(record);
+  mirrorRecommendationWrite(record);
 
   return record;
 }
@@ -1246,23 +1282,27 @@ export function isImmutableTerminal(status: TransactionLifecycleStatus) {
 }
 
 export function listApprovalRecords(walletAddress?: string) {
-  const normalizedWallet = walletAddress?.toLowerCase();
-
   return getApprovals()
-    .filter((record) => !normalizedWallet || record.walletAddress.toLowerCase() === normalizedWallet)
+    .filter((record) => !walletAddress || walletsMatch(record.walletAddress, walletAddress))
     .sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime());
 }
 
-export function createApprovalRecord(input: Omit<UserApprovalRecord, "id" | "createdAt" | "status" | "autoExecuted">) {
+export function createApprovalRecord(
+  input: Omit<UserApprovalRecord, "id" | "createdAt" | "status" | "autoExecuted"> & {
+    status?: UserApprovalRecord["status"];
+  },
+) {
   const record: UserApprovalRecord = {
     id: createRecordId("approval"),
     ...input,
-    status: "confirmed",
+    walletAddress: canonicalWalletAddress(input.walletAddress),
+    status: input.status ?? "confirmed",
     autoExecuted: false,
     createdAt: new Date().toISOString(),
   };
 
   getApprovals().unshift(record);
+  mirrorApprovalWrite(record);
 
   return record;
 }
@@ -1284,8 +1324,11 @@ export async function getAuditSourceRecords(walletAddress: string): Promise<{
   };
 }
 
-export function getUserRuleRecord(walletAddress = "0xDemoWallet") {
-  const existing = getUserRules().find((rule) => rule.walletAddress.toLowerCase() === walletAddress.toLowerCase());
+export function getUserRuleRecord(
+  walletAddress = "0xDemoWallet",
+  _scope?: { chainFamily?: string; network?: string },
+) {
+  const existing = getUserRules().find((rule) => walletsMatch(rule.walletAddress, walletAddress));
 
   return {
     ...getDefaultRules(walletAddress),
@@ -1295,9 +1338,10 @@ export function getUserRuleRecord(walletAddress = "0xDemoWallet") {
 }
 
 export function upsertUserRuleRecord(input: UserRule) {
+  const walletAddress = canonicalWalletAddress(input.walletAddress);
   const createdAt = input.createdAt ?? new Date().toISOString();
-  const defaults = getDefaultRules(input.walletAddress);
-  const existingIndex = getUserRules().findIndex((rule) => rule.walletAddress.toLowerCase() === input.walletAddress.toLowerCase());
+  const defaults = getDefaultRules(walletAddress);
+  const existingIndex = getUserRules().findIndex((rule) => walletsMatch(rule.walletAddress, walletAddress));
   // Always auto-increment version on every upsert so decision/execution
   // see a monotonically-increasing versioned snapshot. Client-supplied
   // version is ignored — trusted storage owns the version counter.
@@ -1305,6 +1349,7 @@ export function upsertUserRuleRecord(input: UserRule) {
   const record: UserRule = {
     ...defaults,
     ...input,
+    walletAddress,
     autoExecute: false,
     version: currentVersion + 1,
     createdAt,
@@ -1316,7 +1361,31 @@ export function upsertUserRuleRecord(input: UserRule) {
     getUserRules().unshift(record);
   }
 
+  mirrorUserRuleWrite(record);
+
   return record;
+}
+
+export function resetMemoryStorageForTests() {
+  memoryStore.__goldenRaccoonAlertRules = [];
+  memoryStore.__goldenRaccoonAlertObservations = [];
+  memoryStore.__goldenRaccoonAlerts = [];
+  memoryStore.__goldenRaccoonAlertDeliveries = [];
+  memoryStore.__goldenRaccoonNotificationPreferences = [];
+  memoryStore.__goldenRaccoonAgentRuns = [];
+  memoryStore.__goldenRaccoonRecommendations = [];
+  memoryStore.__goldenRaccoonTransactions = [];
+  memoryStore.__goldenRaccoonTransactionEvents = [];
+  memoryStore.__goldenRaccoonTransactionObservations = [];
+  memoryStore.__goldenRaccoonApprovals = [];
+  memoryStore.__goldenRaccoonUserRules = [];
+  memoryStore.__goldenRaccoonX402PaymentReceipts = [];
+  memoryStore.__goldenRaccoonWatchlistEntries = [];
+  memoryStore.__goldenRaccoonWatchlistScanRuns = [];
+  memoryStore.__goldenRaccoonDiscoveryAlerts = [];
+  memoryStore.__goldenRaccoonHydrationPromise = undefined;
+  memoryStore.__goldenRaccoonHydrationStarted = false;
+  memoryStore.__goldenRaccoonLastHydration = undefined;
 }
 
 export function listX402PaymentReceipts() {
@@ -1929,25 +1998,6 @@ export async function addWatchlistEntriesBulk(inputs: CreateWatchlistInput[]): P
   }
 
   return { appliedCount: added.length };
-}
-
-export function resetMemoryStorageForTests() {
-  memoryStore.__goldenRaccoonAlertRules = [];
-  memoryStore.__goldenRaccoonAlertObservations = [];
-  memoryStore.__goldenRaccoonAlerts = [];
-  memoryStore.__goldenRaccoonAlertDeliveries = [];
-  memoryStore.__goldenRaccoonNotificationPreferences = [];
-  memoryStore.__goldenRaccoonAgentRuns = [];
-  memoryStore.__goldenRaccoonRecommendations = [];
-  memoryStore.__goldenRaccoonTransactions = [];
-  memoryStore.__goldenRaccoonTransactionEvents = [];
-  memoryStore.__goldenRaccoonTransactionObservations = [];
-  memoryStore.__goldenRaccoonWatchlistEntries = [];
-  memoryStore.__goldenRaccoonWatchlistScanRuns = [];
-  memoryStore.__goldenRaccoonDiscoveryAlerts = [];
-  memoryStore.__goldenRaccoonHydrationPromise = undefined;
-  memoryStore.__goldenRaccoonHydrationStarted = false;
-  memoryStore.__goldenRaccoonLastHydration = undefined;
 }
 
 export function computeBuyRiskTrend(walletAddress?: string, limit?: number) { return []; }

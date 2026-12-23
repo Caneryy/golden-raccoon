@@ -139,7 +139,7 @@ function mapTransactionObservationRow(row: Record<string, unknown>): Transaction
 
 function mapAgentRunRow(row: Record<string, unknown>): AgentRunRecord {
   const results = toJson(row.results);
-  const targetToken = toJson(row.target_token);
+  const targetToken = toJson(row.target_token) ?? toJson(row.target_token_data);
   const sourceStatuses = toJson(row.source_statuses);
   return {
     id: typeof row.id === "string" ? row.id : String(row.id ?? ""),
